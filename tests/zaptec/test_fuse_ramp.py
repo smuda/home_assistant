@@ -259,26 +259,29 @@ class TestMissingEntities(RampBase):
 
 
 class TestNeverBelowEvMin(RampBase):
-    def test_unknown_max_writes_one_step_above_ev_min(self):
-        # Maintainer rule: "we should never write a number below 6A per
-        # phase". The charger's max reads unknown, so current_max is 0.
+    def test_unknown_max_writes_nothing(self):
+        # The charger's max reads unknown, so current_max is 0 and a
+        # raise to 13 looks like a ramp start. The comparison is not
+        # trusted: no write, no ramp (#67; see
+        # test_fuse_degraded_max_current).
         e = ramp_entities(ramp="off", **scenario(13, 0, secs_since=1000))
         e[MAX_ENTITY].state = "unknown"
         g = Guard(self.automation, e)
         calls = g.run()
         self.assertEqual(g.scope["current_max"], 0)
         self.assertEqual(g.scope["raw_target"], 13)
-        self.assertEqual(g.writes, [10])
-        self.assertIn(RAMP_ON, calls)
+        self.assertEqual(g.writes, [])
+        self.assertNotIn(RAMP_ON, calls)
 
-    def test_unknown_max_with_small_target_writes_ev_min(self):
+    def test_unknown_max_with_small_target_writes_nothing(self):
+        # Even a target at ev_min is not written on an unreadable max.
         e = ramp_entities(ramp="off", **scenario(6, 0, secs_since=1000))
         e[MAX_ENTITY].state = "unknown"
         g = Guard(self.automation, e)
-        g.run()
+        calls = g.run()
         self.assertEqual(g.scope["current_max"], 0)
-        for value in g.writes:
-            self.assertGreaterEqual(value, 6)
+        self.assertEqual(g.writes, [])
+        self.assertNotIn(SET_MAX, calls)
 
 
 class TestRampEnd(RampBase):

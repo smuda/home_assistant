@@ -134,6 +134,70 @@ def _as_local(value):
     return value.astimezone(dt.timezone.utc)
 
 
+class AverageStepSensor:
+    """Model of HA's `statistics` sensor, `average_step`, with `max_age`.
+
+    Follows homeassistant/components/statistics/sensor.py at HA
+    2026.11.3: every source event, a state change or a report alike,
+    adds a sample at its time and purges and recomputes; a sample is
+    dropped when it is strictly older than max_age, except that the
+    last remaining one is kept (keep_last_sample); the average weights
+    each sample by the time to the next, so the newest sample has no
+    weight until another arrives. `unavailable` makes the sensor
+    unavailable and adds no sample. `unknown` also adds no sample, but
+    upstream's _add_state_to_queue sets availability to
+    `state != "unavailable"` before returning, so it makes the sensor
+    available again, showing the kept samples' value (unavailable
+    then unknown shows the last kept sample).
+    The sensor starts unavailable. The 1 s purge coalescing is not
+    modelled: it only delays a purge, and a report recomputes anyway.
+
+    Times are seconds as floats; the caller feeds events in order.
+    """
+
+    def __init__(self, max_age=20.0):
+        self.max_age = max_age
+        self.samples = []  # (t, value), oldest first
+        self.available = False
+
+    def feed(self, t, state):
+        if state == "unavailable":
+            self.available = False
+        elif state == "unknown":
+            self.available = True
+        else:
+            try:
+                value = float(state)
+            except (TypeError, ValueError):
+                value = None
+            if value is not None and math.isfinite(value):
+                self.samples.append((t, value))
+                self.available = True
+        self._purge(t)
+
+    def value(self, t):
+        self._purge(t)
+        if not self.available or not self.samples:
+            return "unavailable"
+        if len(self.samples) == 1:
+            return round(self.samples[0][1], 2)
+        span = self.samples[-1][0] - self.samples[0][0]
+        if span == 0:
+            values = [v for _, v in self.samples]
+            return round(sum(values) / len(values), 2)
+        total = sum(
+            prev[1] * (cur[0] - prev[0])
+            for prev, cur in zip(self.samples, self.samples[1:])
+        )
+        return round(total / span, 2)
+
+    def _purge(self, t):
+        while self.samples and t - self.samples[0][0] > self.max_age:
+            if len(self.samples) == 1:
+                break
+            self.samples.pop(0)
+
+
 def load_yaml(path):
     with open(path) as f:
         return yaml.safe_load(f)

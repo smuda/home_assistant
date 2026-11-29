@@ -253,12 +253,27 @@ Each evaluation picks one action, in priority order:
    Mode".
 
 Evaluated once a minute, on charge-status changes, immediately
-when a phase crosses 23 A, or when
+when a raw phase goes above 23 A or a filtered phase goes above 24 A, or
+when
 `binary_sensor.p1_sustained_overload` turns on. It runs only while
 actually charging (`connected_charging`), while the fuse-pause
 helper is on (so resume can be evaluated), while a stop is pending,
 or while disconnected with `max_laddstrom` not at 6 A (Floor start)
 -- never while `connected_requesting` (see Eco Mode below).
+
+### Max current unavailable
+
+While charging with `number.zag064494_max_laddstrom` unavailable or
+unknown, the guard writes nothing: normal, ramp and emergency writes
+all need the max current. The stop and resume paths are unchanged.
+
+Evidence: `max(homeassistant_entity_available{entity=...})` in
+VictoriaMetrics at 30 s steps, 2026-02-01 to 2026-11-29. The max
+current went unavailable 14 times, and in every episode
+`laddstatus`, `laddeffekt` and `strom_fas_1` were unavailable too (the
+whole Zaptec integration, never the number alone). Episodes lasted 30
+s to 4.8 days, most about 10 min. With `laddstatus` unavailable the
+guard is not charging, so its charging path does not run.
 
 ### Do not disturb Eco Mode
 
@@ -315,45 +330,70 @@ draws far less) could otherwise trigger a false stop -- the very
 abort we are trying to avoid. To prevent that, `P1_phase_current`
 above is read from filtered sensors
 (`sensor.p1_fas_{1,2,3}_filtrerad`, see
-`../../sensors/p1_filtered_sensors.yaml`):
-a 20-second moving average dilutes a one-sample spike below the
-stop and emergency thresholds while still tracking real, sustained
-load. The normal current-adjustment path is already noise-tolerant
-via its deadband and 15-minute interval.
+`../../sensors/p1_filtered_sensors.yaml`). They are `statistics`
+sensors with `state_characteristic: average_step`, `max_age` 20 s
+and `keep_last_sample`: a time-weighted average of the raw phase
+over the last 20 s. A single 5 s spike to 24.3 A over a steady 20 A
+reads about 21.4 A, below the 24 A emergency (model test,
+`tests/zaptec/test_p1_filtered.py`). The normal current-adjustment
+path is already noise-tolerant via its deadband and 15-minute
+interval.
+
+What the filtered value shows after a real step. Each meter report
+(about every 5 s, the 5 s samples seen in #63) adds a sample, and a
+timer drops samples older than 20 s, so after the raw source steps
+and then holds steady, the filtered value reaches the new level
+within 20 s of the step and stays there. The newest sample has no
+weight until the next report arrives, so it lags by one report
+interval. Evidence: HA 2026.11.3
+`homeassistant/components/statistics/sensor.py` (the state-change and
+state-report subscriptions both add a sample and recompute; the purge
+timer fires when the oldest sample reaches `max_age`;
+`_stat_average_step` weights each value by its duration), and the
+model test above.
+
+The previous `filter` sensors recomputed only on a state change, so a
+step to a steady value held the pre-step average: #63 (the filtered
+phase read 3.75 A low for 150 s on 2026-11-25). Because the filtered
+value can still trail a step by up to 20 s, the guard also triggers
+when a filtered phase goes above `emergency_phase`; otherwise the cut
+would wait for the minute tick after the raw 23 A wake-up, which
+fires at the crossing, before the filtered value has moved.
 
 The charger's own current (`c1..c3`) is deliberately read raw
 (`sensor.zag064494_strom_fas_{1,2,3}`), not filtered. The Zaptec
-sensor updates via the cloud only every few minutes, and a `filter`
-sensor recomputes only when its source updates, so a filtered
-charger value shows the previous reading for a whole update
-interval. Right after a charge starts it still read 0 A, so the
-car's own ~15 A was counted as household load and the automation
-fuse-stopped the car every time it resumed (observed 2026-10-11).
-The raw value is capped at `number.zag064494_max_laddstrom`: the
-car cannot draw more than the commanded max, so a reading stuck
-high after a reduction cannot hide household load. Because that cap
-drops the moment a reduction lands, while the filtered P1 still holds
-up to 20 s of the old car current, the stop decision alone uses the
-lower of filtered and raw P1 per phase; otherwise that lag would read
-as household load and false-stop the car.
+sensor updates via the cloud only every few minutes, and a filter
+that recomputes only when its source updates shows the previous
+reading for a whole update interval. Right after a charge starts it
+still read 0 A, so the car's own ~15 A was counted as household load
+and the automation fuse-stopped the car every time it resumed
+(observed 2026-10-11). The raw value is capped at
+`number.zag064494_max_laddstrom`: the car cannot draw more than the
+commanded max, so a reading stuck high after a reduction cannot hide
+household load. Because that cap drops the moment a reduction lands,
+while the filtered P1 takes up to 20 s to reflect the reduction (raw
+drops at once), the stop decision alone uses the lower of filtered
+and raw P1 per phase; otherwise that lag would read as household load
+and false-stop the car.
 
-Fail-safe on meter loss. The Home Assistant `filter` platform
-keeps emitting its last value when its source stops updating, so a
-frozen filtered sensor can read numeric-but-stale. The automation
-therefore judges the feed's *liveness* from the raw meter's
+Fail-safe on meter loss. A `statistics` sensor with
+`keep_last_sample` keeps showing its last value when the source stops
+reporting or goes `unknown`; when the source goes `unavailable` the
+sensor becomes unavailable and the guard falls back to the raw meter
+(HA 2026.11.3 `statistics/sensor.py`, `_add_state_to_queue`). A
+frozen filtered sensor can therefore read numeric-but-stale. The
+automation judges the feed's *liveness* from the raw meter's
 `last_reported` (it advances on every meter push, even an unchanged
 value; no push for `max_age` seconds means the feed is dead). If the
-feed is dead, the phase's non-car load is set to `failsafe_other`
-(18 A), which floors the car to 6 A -- a meter dropout is never read
-as zero load (which would wrongly allow the full 16 A). If even the
-raw meter is gone, the same fail-safe applies. The wake-up trigger
-still watches the raw
-meter for a fast surge; only the decision uses the filtered values.
-See "Filtered P1 sensors" under setup below.
+feed is dead, or the raw phase is `unknown`, the phase's non-car load
+is set to `failsafe_other` (18 A), which floors the car to 6 A -- a
+meter dropout is never read as zero load (which would wrongly allow
+the full 16 A). If even the raw meter is gone, the same fail-safe
+applies. See "Filtered P1 sensors" under setup below.
 
 The `outlier` filter is deliberately not used: it can reject a
 *genuine* large load step (above its radius) indefinitely, hiding
-real load -- a fail-unsafe blind spot for a fuse guard. The moving
+real load -- a fail-unsafe blind spot for a fuse guard. The 20 s
 average has no such failure mode.
 
 ### Battery grid charge
@@ -460,15 +500,19 @@ same way. Its `last_changed` is compared with that of
 
 ### Filtered P1 sensors
 
-`sensors/p1_filtered_sensors.yaml` (repo root) defines three `filter`
-sensors that clean the P1 phase currents (a 20-second moving
-average). They are platform sensors, not automations, loaded via
+`sensors/p1_filtered_sensors.yaml` (repo root) defines three `statistics`
+sensors that clean the P1 phase currents (see "Noise filtering"
+above). They are platform sensors, not automations, loaded via
 `sensor: !include_dir_merge_list sensors/` in `configuration.yaml`
 and shipped by `make deploy`. Changing them needs a Home Assistant
 restart, not just an automation reload.
 Confirm the resulting entity ids are `sensor.p1_fas_1_filtrerad`,
 `_2_`, `_3_` (Home Assistant derives them from the friendly names).
 Until they exist the automation falls back to the raw P1 sensors.
+Replacing the old `filter` sensors needs their entity registry
+entries removed first: HA keys on platform and unique_id, so a
+`statistics` sensor with the same unique_id would register as
+`sensor.p1_fas_1_filtrerad_2` instead.
 
 ## Battery hold
 
@@ -698,7 +742,7 @@ Edit the `variables` block in `Dynamic_fuse_protection.yaml`:
 - `floor_start_delay` -- seconds `laddstatus` must read
   `disconnected` before Floor start writes `ev_min`. 60.
 
-The moving-average `window_size` for the noise filter lives in
+The `max_age` of the noise filter (20 s) lives in
 `sensors/p1_filtered_sensors.yaml`, not here.
 
 The battery hold has its own `variables` block in
@@ -722,9 +766,9 @@ The battery hold has its own `variables` block in
   the fuse, i.e. when not stopping would trip the whole-house main
   fuse anyway. That is a single deliberate stop, and it auto-resumes
   when load falls, so it does not reintroduce the abort problem.
-- Filter lag is deliberate. The moving average means the stop and
-  emergency paths react to a sustained load a few seconds late rather
-  than to an instantaneous spike. That is safe: the fuse tolerates
+- Filter lag is deliberate. The stop and emergency paths react to a
+  sustained load late rather than to an instantaneous spike (see
+  "Noise filtering"). That is safe: the fuse tolerates
   brief overcurrent (its time-current curve) and the margin absorbs
   the rest, while the gain is immunity to false stops.
 - Eco Mode coexistence. Because writing the charge current is
