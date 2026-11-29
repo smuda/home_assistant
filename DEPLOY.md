@@ -82,6 +82,20 @@ is MISSING, `unavailable`, or whose file has no top-level `id:`
 (NO-ID) makes the command exit non-zero. That is the silent failure
 it guards against.
 
+It also lists the repo's sensors (the `name:` entries under
+`sensors/*.yaml`) with their state. A sensor id that is not in HA
+prints as MISSING, and one whose registry entry has no provider
+prints as RESTORED (HA writes state `unavailable` with attribute
+`restored: true`, `RegistryEntry.write_unavailable_state` in
+`homeassistant/helpers/entity_registry.py`, 2026.11.3). A plain
+`unavailable` without `restored` is a source that is down and still
+passes. It lists duplicate `_N` entities (`sensor.foo_2` next to
+`sensor.foo`) of repo sensors and template entities. It exits
+non-zero on a MISSING or RESTORED repo sensor, or while any
+duplicate remains. Right after a restart a slowly loading platform
+can briefly show `restored: true`; re-run once startup settles
+before treating it as a broken swap.
+
 It uses `POST /api/template` because
 `GET /api/config/automation/config/<id>` 404s for `!include_dir_list`
 automations and `GET /api/error_log` 404s on this HA version.
@@ -99,10 +113,65 @@ charges") is `automation.battery_charge_cap_while_the_car_charges`.
 last_changed also moves on any state change (on/off), so it is a
 hint, not proof, of a reload.
 
+## Changing a sensor's platform
+
+Switching a sensor to another platform while keeping its name (#63:
+`sensor.p1_fas_N_filtrerad` from `platform: filter` to `platform:
+statistics`) registers the new sensor as `..._2`. The old id stays in
+the entity registry as `unavailable` (not provided), so anything
+reading the original id reads `unavailable` until the swap below is
+done.
+
+Why: in HA 2026.11.3 the registry is keyed by (domain, platform,
+unique_id), and an entity id is taken while any registered entry
+holds it. In `homeassistant/helpers/entity_registry.py`,
+`EntityRegistry.async_get_or_create` pops
+`deleted_entities[(domain, platform, unique_id)]` and restores that
+entry's entity_id only if `_entity_id_available`, which is false
+while the id is registered or in the state machine. `async_remove`
+stores the removed entry in `deleted_entities` under that key. The new
+platform is a new key, so it cannot get the old entry's id. Deleting
+only the `_2` does not help: its id is restored when an entity with
+the same key is created again.
+
+Observed after the #70 restart (2026-11-29, `POST /api/template`):
+`sensor.p1_fas_N_filtrerad` was `unavailable` and
+`sensor.p1_fas_N_filtrerad_2` was numeric.
+
+Steps, as done for #63 after #70. Steps 2 and 3 are the
+maintainer's, in the GUI (see "Deploying from an agent session"):
+
+1. `make deploy`, then restart Home Assistant. Platform sensors have
+   no reload service; see "Automations and sensors (one-time step)".
+2. Settings -> Devices & services -> Entities. Search for the sensor.
+   On the old entry (shown as not provided, integration Filter): cog
+   -> Delete.
+3. On the `_2` entry (integration Statistics): cog -> Entity ID,
+   change it to the original id, Update. No restart needed.
+4. `make verify-deploy`. It fails on a remaining `_2` duplicate, on a
+   repo sensor id that is MISSING (a half-done swap: old entry
+   deleted, `_2` not yet renamed), and on a repo sensor with no
+   provider (RESTORED: the wrong entry was deleted in step 2, or the
+   new platform failed to set up). The last one rests on
+   `RegistryEntry.write_unavailable_state`
+   (`homeassistant/helpers/entity_registry.py:500`, 2026.11.3),
+   which writes state `unavailable` with attribute `restored: true`;
+   live, `sensor.torktumlare_effekt` shows exactly that. Right after
+   a restart a slowly loading platform can briefly show
+   `restored: true`; re-run once startup settles before treating it
+   as a broken swap.
+
+History stays attached to the id. `GET
+/api/history/period/2026-11-29T04:30:00+00:00?filter_entity_id=sensor.p1_fas_1_filtrerad`
+returned 146 states from 04:30 to 05:04 UTC under the one id,
+spanning the filter-era and statistics-era values. Deleting the old
+entries before the restart was not tried.
+
 ## Deploying from an agent session
 
 - The agent runs plain `make deploy`, and only after the
-  maintainer's explicit go-ahead for that deploy. Approval for one
+  maintainer, in their own message, gives an explicit go-ahead for
+  that deploy. Approval for one
   deploy is not approval for the next. The standalone
   `make reload-*` and `make deploy-*` targets change the live
   instance too, so they need the same per-deploy go-ahead.
@@ -132,6 +201,32 @@ hint, not proof, of a reload.
   `homeassistant.local:8123`, or `192.168.60.10:8123` with
   `HA_HOST=192.168.60.10` when mDNS fails. The committed sandbox
   network allowlist does not include it.
+- Registry edits are maintainer GUI steps, whether the agent runs
+  inside or outside the sandbox, until the maintainer, in their own
+  message, approves a registry tool. The registry is reachable only
+  over HA's WebSocket API
+  (`homeassistant/components/config/entity_registry.py` in 2026.11.3
+  registers only `websocket_api` commands, no HTTP view).
+  The upgrade fails inside the sandbox: curl with upgrade headers to
+  `http://homeassistant.local:8123/api/websocket` got `HTTP/1.1 400`
+  ("No WebSocket UPGRADE hdr: None") inside it and `101 Switching
+  Protocols` outside it (2026-11-29). Registry steps go in the PR's
+  deploy steps as maintainer GUI steps; see "Changing a sensor's
+  platform".
+- A restart a deploy needs is listed in the PR's deploy steps. The
+  agent restarts only after the maintainer, in their own message,
+  gives a go-ahead that names it. The command, in the same form as
+  the Makefile reload targets:
+
+  ```sh
+  curl -sf -X POST -H "Authorization: Bearer $(tr -d '\r\n' < metrics/vmconfig/homeassistant-token)" http://homeassistant.local:8123/api/services/homeassistant/restart
+  ```
+
+  It runs inside the sandbox with `homeassistant.local:8123` declared
+  as an allowed network host, as for `make verify-deploy`. Run it
+  without `-v`, `--trace` or `-L`, so the token is never printed.
+  There is no make target for it. A restart not listed there needs
+  its own go-ahead.
 - After any deploy, whether the agent ran it or the maintainer did,
   the agent runs `make verify-deploy` and reports which automations
   are loaded and whether their last_changed moved, instead of
