@@ -50,6 +50,28 @@ Create a GitHub issue.
 
 Run `gh issue view <number> --comments`.
 
+## Writing an agent brief
+
+Check these before handing a fix to an agent:
+
+- Before prescribing behaviour for a degraded input, look up in
+  VictoriaMetrics how often that input degrades on its own, and say
+  the result in the brief. #67: the charger max current never went
+  unavailable without the whole integration, so the prescribed
+  emergency write handled a case that does not happen. The trace:
+  `max(homeassistant_entity_available{entity=...})` at a 30 s step,
+  2026-02-01 to 2026-11-29, showed the max current unavailable 14
+  times, each time together with `laddstatus`, `laddeffekt` and
+  `strom_fas_1`.
+- Before writing "existing tests pass unchanged", grep the tests for
+  ones asserting the bug's behaviour and name them. #67:
+  `test_fuse_ramp.py` pinned the bug's writes.
+- Check the proposed fix against `CODING_STANDARDS.md`. #67: the
+  emergency write contradicted "inputs that gate the write stay under
+  the rule".
+- If the fix has deploy steps (registry, restart), list them in the
+  brief and point at DEPLOY.md, "Changing a sensor's platform".
+
 ## Wayfinding operations
 
 Used by `/wayfinder`. The **map** is a single issue with **child**

@@ -175,6 +175,130 @@ class CollectIdsTest(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
 
 
+class SlugifyTest(unittest.TestCase):
+    def test_examples(self):
+        cases = {
+            "P1 fas 1 filtrerad": "p1_fas_1_filtrerad",
+            "VictoriaMetrics dataalder": "victoriametrics_dataalder",
+            "Golvv\u00e4rme": "golvvarme",
+        }
+        for name, want in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(verify_deploy.slugify(name), want)
+
+    def test_leading_and_trailing_punctuation_stripped(self):
+        self.assertEqual(verify_deploy.slugify("  --Foo bar!! "), "foo_bar")
+        self.assertEqual(verify_deploy.slugify("(P1) fas"), "p1_fas")
+
+    def test_runs_of_other_characters_collapse(self):
+        self.assertEqual(verify_deploy.slugify("a  -- /b"), "a_b")
+        self.assertEqual(verify_deploy.slugify("A_B"), "a_b")
+
+    def test_swedish_letters_lose_accents(self):
+        self.assertEqual(verify_deploy.slugify("\u00c5ngv\u00e4der \u00d6"), "angvader_o")
+
+
+class CollectSensorIdsTest(unittest.TestCase):
+    def collect(self, files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel, text in files.items():
+                write(tmp, rel, text)
+            return verify_deploy.collect_sensor_ids(Path(tmp))
+
+    def test_two_space_and_dash_forms(self):
+        got = self.collect(
+            {
+                "sensors/a.yaml": (
+                    "- platform: statistics\n"
+                    "  name: Alpha One\n"
+                    "- name: Beta Two\n"
+                    "  platform: filter\n"
+                )
+            }
+        )
+        self.assertEqual(got, ["sensor.alpha_one", "sensor.beta_two"])
+
+    def test_quoting_and_trailing_comment(self):
+        got = self.collect(
+            {
+                "sensors/a.yaml": (
+                    '  name: "Double Q"\n'
+                    "  name: 'Single Q'\n"
+                    "  name: Plain\n"
+                    "  name: Commented  # note\n"
+                    '  name: "Quoted Comment" # note\n'
+                )
+            }
+        )
+        self.assertEqual(
+            got,
+            [
+                "sensor.commented",
+                "sensor.double_q",
+                "sensor.plain",
+                "sensor.quoted_comment",
+                "sensor.single_q",
+            ],
+        )
+
+    def test_deeper_name_ignored(self):
+        got = self.collect(
+            {
+                "sensors/a.yaml": (
+                    "  name: Top\n"
+                    "    name: Nested\n"
+                    "      name: Deeper\n"
+                    "  attributes:\n"
+                    "    name: AlsoNested\n"
+                    "  - name: Dash In List Under Key\n"
+                )
+            }
+        )
+        self.assertIn("sensor.top", got)
+        for bad in (
+            "sensor.nested",
+            "sensor.deeper",
+            "sensor.alsonested",
+            "sensor.dash_in_list_under_key",
+        ):
+            self.assertNotIn(bad, got)
+
+    def test_only_sensors_dir_top_level_yaml_scanned(self):
+        got = self.collect(
+            {
+                "sensors/a.yaml": "  name: In Sensors\n",
+                "sensors/sub/b.yaml": "  name: Too Deep\n",
+                "sensors/notes.txt": "  name: Not Yaml\n",
+                "other/c.yaml": "  name: Elsewhere\n",
+                "automations/d.yaml": "  name: Automation\n",
+            }
+        )
+        self.assertEqual(got, ["sensor.in_sensors"])
+
+    def test_sorted_and_deduplicated(self):
+        got = self.collect(
+            {
+                "sensors/b.yaml": "  name: Zed\n  name: Alpha\n",
+                "sensors/a.yaml": "  name: Alpha\n  name: Mid\n",
+            }
+        )
+        self.assertEqual(got, ["sensor.alpha", "sensor.mid", "sensor.zed"])
+
+    def test_no_sensors_dir_is_empty(self):
+        self.assertEqual(self.collect({"automations/a.yaml": "id: '1'\n"}), [])
+
+    def test_real_repo_sensor_ids(self):
+        self.assertEqual(
+            verify_deploy.collect_sensor_ids(ROOT),
+            [
+                "sensor.p1_fas_1_filtrerad",
+                "sensor.p1_fas_2_filtrerad",
+                "sensor.p1_fas_3_filtrerad",
+                "sensor.victoriametrics_dataalder",
+            ],
+        )
+
+
 class TemplateTest(unittest.TestCase):
     def test_template_mentions_required_pieces(self):
         t = verify_deploy.TEMPLATE
@@ -182,6 +306,19 @@ class TemplateTest(unittest.TestCase):
         self.assertIn('attributes.get("id")', t)
         self.assertIn('integration_entities("template")', t)
         self.assertIn("to_json", t)
+
+    def test_template_mentions_duplicates_check(self):
+        t = verify_deploy.TEMPLATE
+        self.assertIn("duplicates", t)
+        self.assertIn("regex_replace", t)
+
+    def test_template_mentions_sensors_list(self):
+        t = verify_deploy.TEMPLATE
+        self.assertIn("sensors", t)
+        self.assertIn("states.sensor", t)
+
+    def test_template_mentions_restored(self):
+        self.assertIn("restored", verify_deploy.TEMPLATE)
 
 
 class FetchTest(unittest.TestCase):
@@ -258,6 +395,40 @@ def tmpl(ent, state, changed="2026-11-18T10:00:00+00:00"):
     return {"entity_id": ent, "state": state, "last_changed": changed}
 
 
+def dup(ent, state, base, base_state):
+    return {
+        "entity_id": ent,
+        "state": state,
+        "base": base,
+        "base_state": base_state,
+    }
+
+
+def sens(ent, state, restored=None):
+    # restored=None leaves the key out, as HA does for provided entities.
+    d = {"entity_id": ent, "state": state}
+    if restored is not None:
+        d["restored"] = restored
+    return d
+
+
+SENSOR_FAIL = (
+    "FAIL: %d repo sensor(s) MISSING or RESTORED (no provider); "
+    "see DEPLOY.md, \"Changing a sensor's platform\""
+)
+P1 = "sensor.p1_fas_1_filtrerad"
+DUP_FAIL = (
+    "FAIL: %d duplicate entity id(s); "
+    "see DEPLOY.md, \"Changing a sensor's platform\""
+)
+P1_DUP = dup(
+    "sensor.p1_fas_1_filtrerad_2",
+    "19.2",
+    "sensor.p1_fas_1_filtrerad",
+    "unavailable",
+)
+
+
 class FormatReportTest(unittest.TestCase):
     def test_all_present_exact_output(self):
         repo = [
@@ -270,8 +441,18 @@ class FormatReportTest(unittest.TestCase):
                 auto("1111111111111", "automation.a_long_name", "on", "T1"),
             ],
             "templates": [],
+            "duplicates": [],
+            "sensors": [
+                sens("sensor.p1_fas_1_filtrerad", "18.5"),
+                sens("sensor.victoriametrics_dataalder", "42"),
+                sens("sensor.unrelated", "1"),
+            ],
         }
-        lines, code = verify_deploy.format_report(repo, data)
+        lines, code = verify_deploy.format_report(
+            repo,
+            data,
+            ["sensor.p1_fas_1_filtrerad", "sensor.victoriametrics_dataalder"],
+        )
         self.assertEqual(
             lines,
             [
@@ -279,7 +460,12 @@ class FormatReportTest(unittest.TestCase):
                 "  1111111111111  automation.a_long_name  on   T1",
                 "  2222222222222  automation.bb           off  T2",
                 "Template entities (0):",
-                "OK: all 2 automation ids loaded",
+                "Repo sensors (2):",
+                "  sensor.p1_fas_1_filtrerad         18.5",
+                "  sensor.victoriametrics_dataalder  42",
+                "Duplicate entities (0):",
+                "OK: all 2 automation ids loaded, all 2 repo sensors present, "
+                "no duplicate entities",
             ],
         )
         self.assertEqual(code, 0)
@@ -292,6 +478,8 @@ class FormatReportTest(unittest.TestCase):
                 auto("1234567", "automation.y", "on", "T"),
             ],
             "templates": [],
+            "duplicates": [],
+            "sensors": [],
         }
         lines, _ = verify_deploy.format_report(repo, data)
         self.assertEqual(lines[1], "  1        automation.x  on  T")
@@ -305,6 +493,8 @@ class FormatReportTest(unittest.TestCase):
         data = {
             "automations": [auto("1111111111111", "automation.alpha", "on", "T1")],
             "templates": [],
+            "duplicates": [],
+            "sensors": [],
         }
         lines, code = verify_deploy.format_report(repo, data)
         self.assertEqual(
@@ -314,6 +504,8 @@ class FormatReportTest(unittest.TestCase):
                 "  1111111111111  automation.alpha  on  T1",
                 "  2222222222222  MISSING           automations/zaptec/b.yaml",
                 "Template entities (0):",
+                "Repo sensors (0):",
+                "Duplicate entities (0):",
                 "FAIL: 1 of 2 automation(s) not OK "
                 "(MISSING: 1, unavailable: 0, NO-ID: 0)",
             ],
@@ -329,6 +521,8 @@ class FormatReportTest(unittest.TestCase):
                 auto(None, "automation.no_id", "on", "T"),
             ],
             "templates": [],
+            "duplicates": [],
+            "sensors": [],
         }
         lines, code = verify_deploy.format_report(repo, data)
         text = "\n".join(lines)
@@ -346,6 +540,8 @@ class FormatReportTest(unittest.TestCase):
                 tmpl("binary_sensor.a", "unavailable", "T1"),
                 tmpl("sensor.mid", "5", "T2"),
             ],
+            "duplicates": [],
+            "sensors": [],
         }
         lines, code = verify_deploy.format_report([], data)
         self.assertEqual(
@@ -356,6 +552,8 @@ class FormatReportTest(unittest.TestCase):
                 "  binary_sensor.a  unavailable  T1",
                 "  sensor.mid       5            T2",
                 "  sensor.zeta      1            T3",
+                "Repo sensors (0):",
+                "Duplicate entities (0):",
                 "FAIL: no automation files found under automations/",
             ],
         )
@@ -366,6 +564,8 @@ class FormatReportTest(unittest.TestCase):
         data = {
             "automations": [auto("22", "automation.q", "on", "")],
             "templates": [tmpl("sensor.a", "x", ""), tmpl("sensor.bbb", "yy", "")],
+            "duplicates": [],
+            "sensors": [],
         }
         lines, _ = verify_deploy.format_report(repo, data)
         for line in lines:
@@ -374,7 +574,7 @@ class FormatReportTest(unittest.TestCase):
     def test_multiple_missing_counted(self):
         repo = [("1", "automations/a.yaml"), ("2", "automations/b.yaml")]
         lines, code = verify_deploy.format_report(
-            repo, {"automations": [], "templates": []}
+            repo, {"automations": [], "templates": [], "duplicates": [], "sensors": []}
         )
         self.assertEqual(
             lines[-1],
@@ -391,6 +591,8 @@ class FormatReportTest(unittest.TestCase):
         data = {
             "automations": [auto("1111111111111", "automation.alpha", "on", "T1")],
             "templates": [],
+            "duplicates": [],
+            "sensors": [],
         }
         lines, code = verify_deploy.format_report(repo, data)
         self.assertEqual(
@@ -400,6 +602,8 @@ class FormatReportTest(unittest.TestCase):
                 "  1111111111111  automation.alpha  on  T1",
                 "  NO-ID          automations/noid.yaml",
                 "Template entities (0):",
+                "Repo sensors (0):",
+                "Duplicate entities (0):",
                 "FAIL: 1 of 2 automation(s) not OK "
                 "(MISSING: 0, unavailable: 0, NO-ID: 1)",
             ],
@@ -411,6 +615,8 @@ class FormatReportTest(unittest.TestCase):
         data = {
             "automations": [auto(None, "automation.gui", "on", "T")],
             "templates": [],
+            "duplicates": [],
+            "sensors": [],
         }
         lines, code = verify_deploy.format_report(repo, data)
         self.assertNotIn("automation.gui", "\n".join(lines))
@@ -418,7 +624,12 @@ class FormatReportTest(unittest.TestCase):
 
     def test_id_width_is_at_least_no_id_width(self):
         repo = [("1", "automations/a.yaml"), (None, "automations/b.yaml")]
-        data = {"automations": [auto("1", "automation.x", "on", "T")], "templates": []}
+        data = {
+            "automations": [auto("1", "automation.x", "on", "T")],
+            "templates": [],
+            "duplicates": [],
+            "sensors": [],
+        }
         lines, _ = verify_deploy.format_report(repo, data)
         self.assertEqual(lines[1], "  1      automation.x  on  T")
         self.assertEqual(lines[2], "  NO-ID  automations/b.yaml")
@@ -434,6 +645,8 @@ class FormatReportTest(unittest.TestCase):
                 auto("2222222222222", "automation.beta", "unavailable", "T2"),
             ],
             "templates": [],
+            "duplicates": [],
+            "sensors": [],
         }
         lines, code = verify_deploy.format_report(repo, data)
         self.assertEqual(
@@ -459,6 +672,8 @@ class FormatReportTest(unittest.TestCase):
                 auto("4", "automation.d", "on", "T"),
             ],
             "templates": [],
+            "duplicates": [],
+            "sensors": [],
         }
         lines, code = verify_deploy.format_report(repo, data)
         self.assertEqual(lines[0], "Automations (4 in repo):")
@@ -471,13 +686,434 @@ class FormatReportTest(unittest.TestCase):
 
     def test_empty_repo_fails(self):
         lines, code = verify_deploy.format_report(
-            [], {"automations": [], "templates": []}
+            [], {"automations": [], "templates": [], "duplicates": [], "sensors": []}
         )
         self.assertEqual(lines[0], "Automations (0 in repo):")
         self.assertEqual(
             lines[-1], "FAIL: no automation files found under automations/"
         )
         self.assertEqual(code, 1)
+
+    def dup_data(self, duplicates, templates=(), automations=(), sensors=()):
+        return {
+            "automations": list(automations),
+            "templates": list(templates),
+            "duplicates": list(duplicates),
+            "sensors": list(sensors),
+        }
+
+    def test_repo_sensor_duplicate_exact_lines_and_fail(self):
+        repo = [("1111111111111", "automations/a.yaml")]
+        data = self.dup_data(
+            [P1_DUP],
+            automations=[auto("1111111111111", "automation.a", "on", "T")],
+            sensors=[sens(P1, "unavailable"), sens("sensor.p1_fas_1_filtrerad_2", "19.2")],
+        )
+        lines, code = verify_deploy.format_report(
+            repo, data, ["sensor.p1_fas_1_filtrerad"]
+        )
+        self.assertEqual(
+            lines,
+            [
+                "Automations (1 in repo):",
+                "  1111111111111  automation.a  on  T",
+                "Template entities (0):",
+                "Repo sensors (1):",
+                "  sensor.p1_fas_1_filtrerad  unavailable",
+                "Duplicate entities (1):",
+                "  sensor.p1_fas_1_filtrerad_2  19.2  "
+                "(sensor.p1_fas_1_filtrerad: unavailable)",
+                DUP_FAIL % 1,
+            ],
+        )
+        self.assertEqual(code, 1)
+
+    def test_template_entity_duplicate_by_entity_id_fails(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [dup("sensor.t_2", "5", "sensor.t", "5")],
+            templates=[tmpl("sensor.t_2", "5", "T")],
+            automations=[auto("1", "automation.a", "on", "T")],
+        )
+        lines, code = verify_deploy.format_report(repo, data)
+        self.assertEqual(code, 1)
+        self.assertIn("Duplicate entities (1):", lines)
+        self.assertIn(DUP_FAIL % 1, lines)
+
+    def test_template_entity_duplicate_by_base_fails(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [dup("sensor.t_2", "5", "sensor.t", "5")],
+            templates=[tmpl("sensor.t", "5", "T")],
+            automations=[auto("1", "automation.a", "on", "T")],
+        )
+        lines, code = verify_deploy.format_report(repo, data)
+        self.assertEqual(code, 1)
+        self.assertIn(DUP_FAIL % 1, lines)
+
+    def test_unrelated_duplicate_ignored(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [
+                dup(
+                    "sensor.fonsterbelysning_energi_2",
+                    "3",
+                    "sensor.fonsterbelysning_energi",
+                    "4",
+                )
+            ],
+            templates=[tmpl("sensor.t", "5", "T")],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens(P1, "18.5")],
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            lines,
+            [
+                "Automations (1 in repo):",
+                "  1      automation.a  on  T",
+                "Template entities (1):",
+                "  sensor.t  5  T",
+                "Repo sensors (1):",
+                "  sensor.p1_fas_1_filtrerad  18.5",
+                "Duplicate entities (0):",
+                "OK: all 1 automation ids loaded, all 1 repo sensors present, "
+                "no duplicate entities",
+            ],
+        )
+
+    def test_no_duplicates_ok_line_and_section(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens(P1, "18.5")],
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[-2], "Duplicate entities (0):")
+        self.assertEqual(
+            lines[-1],
+            "OK: all 1 automation ids loaded, all 1 repo sensors present, "
+            "no duplicate entities",
+        )
+
+    def test_automation_fail_then_duplicate_fail_in_order(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data([P1_DUP], sensors=[sens(P1, "unavailable")])
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            lines[-2:],
+            [
+                "FAIL: 1 of 1 automation(s) not OK "
+                "(MISSING: 1, unavailable: 0, NO-ID: 0)",
+                DUP_FAIL % 1,
+            ],
+        )
+        self.assertFalse(any(line.startswith("OK:") for line in lines))
+
+    def test_duplicates_sorted_aligned_and_counted(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [
+                dup(
+                    "sensor.p1_fas_3_filtrerad_2",
+                    "7",
+                    "sensor.p1_fas_3_filtrerad",
+                    "unavailable",
+                ),
+                dup(
+                    "sensor.p1_fas_1_filtrerad_10",
+                    "19.2",
+                    "sensor.p1_fas_1_filtrerad",
+                    "on",
+                ),
+            ],
+            automations=[auto("1", "automation.a", "on", "T")],
+        )
+        lines, code = verify_deploy.format_report(
+            repo, data, ["sensor.p1_fas_1_filtrerad", "sensor.p1_fas_3_filtrerad"]
+        )
+        self.assertEqual(code, 1)
+        i = lines.index("Duplicate entities (2):")
+        self.assertEqual(
+            lines[i + 1 : i + 3],
+            [
+                "  sensor.p1_fas_1_filtrerad_10  19.2  "
+                "(sensor.p1_fas_1_filtrerad: on)",
+                "  sensor.p1_fas_3_filtrerad_2   7     "
+                "(sensor.p1_fas_3_filtrerad: unavailable)",
+            ],
+        )
+        self.assertEqual(lines[-1], DUP_FAIL % 2)
+
+    def test_only_relevant_duplicates_counted_in_header(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [P1_DUP, dup("sensor.other_2", "1", "sensor.other", "2")],
+            automations=[auto("1", "automation.a", "on", "T")],
+        )
+        lines, _ = verify_deploy.format_report(
+            repo, data, ["sensor.p1_fas_1_filtrerad"]
+        )
+        self.assertIn("Duplicate entities (1):", lines)
+        self.assertNotIn("other", "\n".join(lines))
+
+    def test_duplicate_section_has_no_trailing_whitespace(self):
+        data = self.dup_data([P1_DUP])
+        lines, _ = verify_deploy.format_report(
+            [("1", "automations/a.yaml")], data, ["sensor.p1_fas_1_filtrerad"]
+        )
+        self.assertIn("Duplicate entities (1):", lines)
+        for line in lines:
+            self.assertEqual(line, line.rstrip(), repr(line))
+
+    def test_no_automation_files_still_returns_early(self):
+        lines, code = verify_deploy.format_report(
+            [], self.dup_data([P1_DUP]), ["sensor.p1_fas_1_filtrerad"]
+        )
+        self.assertEqual(
+            lines[-1], "FAIL: no automation files found under automations/"
+        )
+        self.assertEqual(code, 1)
+
+    def test_repo_sensors_section_exact_with_missing(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens("sensor.p1_fas_1_filtrerad", "18.5")],
+        )
+        lines, code = verify_deploy.format_report(
+            repo,
+            data,
+            ["sensor.victoriametrics_dataalder", "sensor.p1_fas_1_filtrerad"],
+        )
+        i = lines.index("Repo sensors (2):")
+        self.assertEqual(
+            lines[i : i + 4],
+            [
+                "Repo sensors (2):",
+                "  sensor.p1_fas_1_filtrerad         18.5",
+                "  sensor.victoriametrics_dataalder  MISSING",
+                "Duplicate entities (0):",
+            ],
+        )
+        self.assertEqual(code, 1)
+
+    def test_section_order(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            templates=[tmpl("sensor.t", "5", "T")],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens(P1, "1")],
+        )
+        lines, _ = verify_deploy.format_report(repo, data, [P1])
+        heads = [
+            lines.index(h)
+            for h in (
+                "Automations (1 in repo):",
+                "Template entities (1):",
+                "Repo sensors (1):",
+                "Duplicate entities (0):",
+            )
+        ]
+        self.assertEqual(heads, sorted(heads))
+
+    def test_half_done_swap_base_missing_fails(self):
+        # Old entry deleted, _2 not renamed: base id absent everywhere.
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens("sensor.p1_fas_1_filtrerad_2", "19.2")],
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 1)
+        self.assertIn("Repo sensors (1):", lines)
+        self.assertIn("  sensor.p1_fas_1_filtrerad  MISSING", lines)
+        self.assertIn("Duplicate entities (0):", lines)
+        self.assertEqual(lines[-1], SENSOR_FAIL % 1)
+        self.assertFalse(any(line.startswith("OK:") for line in lines))
+
+    def test_unavailable_repo_sensor_is_not_missing(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens(P1, "unavailable")],
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 0)
+        self.assertIn("  sensor.p1_fas_1_filtrerad  unavailable", lines)
+
+    def test_unavailable_with_restored_false_passes(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens(P1, "unavailable", restored=False)],
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 0)
+        self.assertIn("  sensor.p1_fas_1_filtrerad  unavailable", lines)
+        self.assertFalse(any(line.startswith("FAIL:") for line in lines))
+
+    def test_restored_repo_sensor_fails_with_restored_row(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens(P1, "unavailable", restored=True)],
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 1)
+        self.assertIn("Repo sensors (1):", lines)
+        self.assertIn("  sensor.p1_fas_1_filtrerad  RESTORED", lines)
+        self.assertNotIn("  sensor.p1_fas_1_filtrerad  unavailable", lines)
+        self.assertEqual(lines[-1], SENSOR_FAIL % 1)
+        self.assertFalse(any(line.startswith("OK:") for line in lines))
+
+    def test_restored_overrides_numeric_state_text(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens(P1, "18.5", restored=True)],
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 1)
+        self.assertIn("  sensor.p1_fas_1_filtrerad  RESTORED", lines)
+
+    def test_restored_sensor_outside_repo_ignored(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[
+                sens(P1, "18.5"),
+                sens("sensor.torktumlare_effekt", "unavailable", restored=True),
+            ],
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 0)
+        self.assertNotIn("RESTORED", "\n".join(lines))
+
+    def test_missing_and_restored_counted_together(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[
+                sens("sensor.a", "unavailable", restored=True),
+                sens("sensor.c", "1"),
+            ],
+        )
+        lines, code = verify_deploy.format_report(
+            repo, data, ["sensor.a", "sensor.b", "sensor.c"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("  sensor.a  RESTORED", lines)
+        self.assertIn("  sensor.b  MISSING", lines)
+        self.assertIn("  sensor.c  1", lines)
+        fails = [line for line in lines if line.startswith("FAIL:")]
+        self.assertEqual(fails, [SENSOR_FAIL % 2])
+
+    def test_real_state_missing_fails_closed(self):
+        # The verdict compares the displayed text, so a sensor whose real
+        # state is the string "MISSING" also fails.
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens(P1, "MISSING")],
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-1], SENSOR_FAIL % 1)
+
+    def test_restored_fail_order_with_automation_and_duplicates(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [P1_DUP], sensors=[sens(P1, "unavailable", restored=True)]
+        )
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            lines[-3:],
+            [
+                "FAIL: 1 of 1 automation(s) not OK "
+                "(MISSING: 1, unavailable: 0, NO-ID: 0)",
+                SENSOR_FAIL % 1,
+                DUP_FAIL % 1,
+            ],
+        )
+
+    def test_each_missing_sensor_counted(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data(
+            [],
+            automations=[auto("1", "automation.a", "on", "T")],
+            sensors=[sens("sensor.c", "1")],
+        )
+        lines, code = verify_deploy.format_report(
+            repo, data, ["sensor.a", "sensor.b", "sensor.c"]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[-1], SENSOR_FAIL % 2)
+
+    def test_fail_lines_in_order_automations_sensors_duplicates(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data([P1_DUP])
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            lines[-3:],
+            [
+                "FAIL: 1 of 1 automation(s) not OK "
+                "(MISSING: 1, unavailable: 0, NO-ID: 0)",
+                SENSOR_FAIL % 1,
+                DUP_FAIL % 1,
+            ],
+        )
+        self.assertFalse(any(line.startswith("OK:") for line in lines))
+
+    def test_sensor_fail_alone_has_no_other_fail_line(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data([], automations=[auto("1", "automation.a", "on", "T")])
+        lines, code = verify_deploy.format_report(repo, data, [P1])
+        self.assertEqual(code, 1)
+        fails = [line for line in lines if line.startswith("FAIL:")]
+        self.assertEqual(fails, [SENSOR_FAIL % 1])
+
+    def test_no_sensor_ids_section_empty_and_ok(self):
+        repo = [("1", "automations/a.yaml")]
+        data = self.dup_data([], automations=[auto("1", "automation.a", "on", "T")])
+        lines, code = verify_deploy.format_report(repo, data)
+        self.assertEqual(code, 0)
+        self.assertIn("Repo sensors (0):", lines)
+        self.assertEqual(
+            lines[-1],
+            "OK: all 1 automation ids loaded, all 0 repo sensors present, "
+            "no duplicate entities",
+        )
+
+    def test_missing_sensors_key_raises_keyerror(self):
+        with self.assertRaises(KeyError):
+            verify_deploy.format_report(
+                [("1", "automations/a.yaml")],
+                {"automations": [], "templates": [], "duplicates": []},
+            )
+
+    def test_missing_duplicates_key_raises_keyerror(self):
+        with self.assertRaises(KeyError):
+            verify_deploy.format_report(
+                [("1", "automations/a.yaml")],
+                {"automations": [], "templates": [], "sensors": []},
+            )
 
 
 class MainTest(unittest.TestCase):
@@ -508,6 +1144,8 @@ class MainTest(unittest.TestCase):
             return {
                 "automations": [auto("1111111111111", "automation.alpha")],
                 "templates": [tmpl("sensor.t", "3")],
+                "duplicates": [],
+                "sensors": [],
             }
 
         code, out, err, _ = self.run_main(
@@ -523,7 +1161,7 @@ class MainTest(unittest.TestCase):
 
     def test_missing_propagates_exit_1(self):
         def fake(url, token):
-            return {"automations": [], "templates": []}
+            return {"automations": [], "templates": [], "duplicates": [], "sensors": []}
 
         code, out, err, _ = self.run_main(
             fake, {"automations/a.yaml": "id: '1111111111111'\n"}
@@ -705,10 +1343,191 @@ class MainTest(unittest.TestCase):
 
         def fake(url, token):
             seen.append(token)
-            return {"automations": [], "templates": []}
+            return {"automations": [], "templates": [], "duplicates": [], "sensors": []}
 
         self.run_main(fake, token_text="  " + TOKEN + " \n\n")
         self.assertEqual(seen, [TOKEN])
+
+    def test_missing_duplicates_key_exit_2(self):
+        def fake(url, token):
+            return {"automations": [], "templates": []}  # no "duplicates"
+
+        code, out, err, _ = self.run_main(
+            fake, {"automations/a.yaml": "id: '1111111111111'\n"}
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("verify-deploy failed:", err)
+        self.assertNotIn(TOKEN, out + err)
+
+    def test_repo_sensor_duplicate_exit_1_via_sensors_dir(self):
+        def fake(url, token):
+            return {
+                "automations": [auto("1111111111111", "automation.alpha")],
+                "templates": [],
+                "duplicates": [P1_DUP],
+                "sensors": [sens(P1, "unavailable")],
+            }
+
+        code, out, err, _ = self.run_main(
+            fake,
+            {
+                "automations/a.yaml": "id: '1111111111111'\n",
+                "sensors/p1.yaml": '  name: "P1 fas 1 filtrerad"\n',
+            },
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Duplicate entities (1):", out)
+        self.assertIn(DUP_FAIL % 1, out)
+        self.assertNotIn("OK:", out)
+
+    def test_unrelated_duplicate_exit_0(self):
+        def fake(url, token):
+            return {
+                "automations": [auto("1111111111111", "automation.alpha")],
+                "templates": [],
+                "duplicates": [P1_DUP],
+                "sensors": [],
+            }
+
+        code, out, err, _ = self.run_main(
+            fake, {"automations/a.yaml": "id: '1111111111111'\n"}
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("Duplicate entities (0):", out)
+        self.assertIn(
+            "OK: all 1 automation ids loaded, all 0 repo sensors present, "
+            "no duplicate entities",
+            out,
+        )
+
+    def test_half_done_swap_exit_1_via_sensors_dir(self):
+        def fake(url, token):
+            return {
+                "automations": [auto("1111111111111", "automation.alpha")],
+                "templates": [],
+                "duplicates": [],
+                "sensors": [sens("sensor.p1_fas_1_filtrerad_2", "19.2")],
+            }
+
+        code, out, err, _ = self.run_main(
+            fake,
+            {
+                "automations/a.yaml": "id: '1111111111111'\n",
+                "sensors/p1.yaml": '  name: "P1 fas 1 filtrerad"\n',
+            },
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("  sensor.p1_fas_1_filtrerad  MISSING", out)
+        self.assertIn(SENSOR_FAIL % 1, out)
+        self.assertNotIn("OK:", out)
+        self.assertEqual(err, "")
+
+    def test_restored_repo_sensor_exit_1_via_sensors_dir(self):
+        def fake(url, token):
+            return {
+                "automations": [auto("1111111111111", "automation.alpha")],
+                "templates": [],
+                "duplicates": [],
+                "sensors": [sens(P1, "unavailable", restored=True)],
+            }
+
+        code, out, err, _ = self.run_main(
+            fake,
+            {
+                "automations/a.yaml": "id: '1111111111111'\n",
+                "sensors/p1.yaml": '  name: "P1 fas 1 filtrerad"\n',
+            },
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("  sensor.p1_fas_1_filtrerad  RESTORED", out)
+        self.assertIn(SENSOR_FAIL % 1, out)
+        self.assertNotIn("OK:", out)
+        self.assertEqual(err, "")
+
+    def test_plain_unavailable_repo_sensor_exit_0_via_sensors_dir(self):
+        def fake(url, token):
+            return {
+                "automations": [auto("1111111111111", "automation.alpha")],
+                "templates": [],
+                "duplicates": [],
+                "sensors": [sens(P1, "unavailable", restored=False)],
+            }
+
+        code, out, err, _ = self.run_main(
+            fake,
+            {
+                "automations/a.yaml": "id: '1111111111111'\n",
+                "sensors/p1.yaml": '  name: "P1 fas 1 filtrerad"\n',
+            },
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("  sensor.p1_fas_1_filtrerad  unavailable", out)
+
+    def test_all_repo_sensors_present_exit_0_via_sensors_dir(self):
+        def fake(url, token):
+            return {
+                "automations": [auto("1111111111111", "automation.alpha")],
+                "templates": [],
+                "duplicates": [],
+                "sensors": [sens(P1, "18.5")],
+            }
+
+        code, out, err, _ = self.run_main(
+            fake,
+            {
+                "automations/a.yaml": "id: '1111111111111'\n",
+                "sensors/p1.yaml": '  name: "P1 fas 1 filtrerad"\n',
+            },
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "OK: all 1 automation ids loaded, all 1 repo sensors present, "
+            "no duplicate entities",
+            out,
+        )
+
+    def test_missing_sensors_key_exit_2(self):
+        def fake(url, token):
+            return {"automations": [], "templates": [], "duplicates": []}
+
+        code, out, err, _ = self.run_main(
+            fake, {"automations/a.yaml": "id: '1111111111111'\n"}
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("verify-deploy failed:", err)
+        self.assertEqual(out, "")
+        self.assertNotIn(TOKEN, out + err)
+
+    def test_unreadable_sensors_exit_2(self):
+        def fake(url, token):
+            raise AssertionError("fetch must not be called")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            write(root, "automations/a.yaml", "id: '1'\n")
+            bad = root / "sensors" / "bad.yaml"
+            bad.parent.mkdir(parents=True)
+            bad.write_bytes(b"  name: x\n\xff\xfe\x80\n")
+            tok = Path(tmp) / "token"
+            tok.write_text(TOKEN + "\n", encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = verify_deploy.main(
+                    [
+                        "--url", "http://ha.local:8123",
+                        "--token-file", str(tok),
+                        "--root", str(root),
+                    ],
+                    fetch=fake,
+                )
+        self.assertEqual(code, 2)
+        self.assertTrue(
+            err.getvalue().startswith(
+                "verify-deploy failed: cannot read sensors:"
+            ),
+            err.getvalue(),
+        )
+        self.assertEqual(out.getvalue(), "")
 
 
 if __name__ == "__main__":
