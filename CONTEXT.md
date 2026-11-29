@@ -134,8 +134,10 @@ differs, only the attributes differ, or the entity sets
 `last_changed` moves only when the value differs or on
 `force_update`. A report is a write of the same value and
 attributes; it fires `state_reported` and moves only
-`last_reported`. The `filter` platform reacts to state changes only.
-Source: Home Assistant docs, "State objects"; `filter/sensor.py`.
+`last_reported`. The `filter` platform reacts to state changes only;
+the `statistics` platform takes reports as well as state changes.
+Source: Home Assistant docs, "State objects"; `filter/sensor.py`;
+`statistics/sensor.py` (2026.11.3).
 _Avoid_: update
 
 **Unknown Usage**:

@@ -59,13 +59,23 @@ triggers:
     entity_id: sensor.zag064494_laddstatus
     for: "00:00:10"
   # Wake fast on a raw surge; the decision logic below uses the
-  # filtered values, so a spurious spike here cannot cause a stop.
+  # filtered values, so a spurious spike here cannot cause a stop. See
+  # README.md, "Noise filtering".
   - trigger: numeric_state
     entity_id:
       - sensor.p1_meter_strom_fas_1
       - sensor.p1_meter_strom_fas_2
       - sensor.p1_meter_strom_fas_3
     above: 23
+  # Wake when a filtered phase goes above the emergency level, see
+  # README.md, "Noise filtering". The literal must equal
+  # emergency_phase.
+  - trigger: numeric_state
+    entity_id:
+      - sensor.p1_fas_1_filtrerad
+      - sensor.p1_fas_2_filtrerad
+      - sensor.p1_fas_3_filtrerad
+    above: 24
   # Act at once when the optimiser fails to yield, not at the next
   # minute tick.
   - trigger: state
@@ -110,11 +120,10 @@ variables:
   batt_max_w: 10000  # SH10RT battery charge rating, caps a bad reading
   nominal_v: 230  # battery W -> per-phase A (SH10RT charges all three phases evenly)
   current_max: "{{ states('number.zag064494_max_laddstrom')|int(0) }}"
-  # Charger current: raw, never filtered. The Zaptec sensor updates
-  # only every few minutes (cloud), and a `filter` sensor recomputes
-  # only on a source update, so a filtered value shows the PREVIOUS
-  # reading: 0 A for minutes after a charge starts, which reads the
-  # car's own current as household load and forces a false fuse-stop.
+  # Gates every charging write, see README.md, "Max current unavailable".
+  max_known: "{{ states('number.zag064494_max_laddstrom')|is_number }}"
+  # Charger current: raw, never filtered, see README.md, "Noise
+  # filtering".
   # Capped at the commanded max: the car cannot draw more, so a raw
   # reading stuck high after a reduction cannot hide household load.
   c1: "{{ [ states('sensor.zag064494_strom_fas_1')|float(0), current_max ]|min }}"
@@ -130,7 +139,7 @@ variables:
   live2: "{{ states('sensor.p1_meter_strom_fas_2') not in ['unknown','unavailable'] and (now() - states.sensor.p1_meter_strom_fas_2.last_reported).total_seconds() < max_age }}"
   live3: "{{ states('sensor.p1_meter_strom_fas_3') not in ['unknown','unavailable'] and (now() - states.sensor.p1_meter_strom_fas_3.last_reported).total_seconds() < max_age }}"
   # Decision value per phase: filtered (spike-smoothed) when present,
-  # else the raw meter.
+  # else the raw meter. See README.md, "Noise filtering".
   v1: "{{ states('sensor.p1_fas_1_filtrerad') if states('sensor.p1_fas_1_filtrerad') not in ['unknown','unavailable'] else states('sensor.p1_meter_strom_fas_1') }}"
   v2: "{{ states('sensor.p1_fas_2_filtrerad') if states('sensor.p1_fas_2_filtrerad') not in ['unknown','unavailable'] else states('sensor.p1_meter_strom_fas_2') }}"
   v3: "{{ states('sensor.p1_fas_3_filtrerad') if states('sensor.p1_fas_3_filtrerad') not in ['unknown','unavailable'] else states('sensor.p1_meter_strom_fas_3') }}"
@@ -173,7 +182,7 @@ variables:
   # Floor start, see README.md, "Do not disturb Eco Mode".
   floor_wanted: >-
     {{ status == 'disconnected'
-       and states('number.zag064494_max_laddstrom')|is_number
+       and max_known
        and current_max != ev_min }}
   secs_disconnected: >-
     {{ (now() - states.sensor.zag064494_laddstatus.last_changed)
@@ -234,10 +243,8 @@ variables:
     {{ is_paused and charging
        and states.sensor.zag064494_laddstatus.last_changed
            > states.input_boolean.zaptec_fuse_paused.last_changed }}
-  # Stop decision uses the lower of filtered and raw P1 per phase. Raw
-  # falls with the car at once after a reduction, while filtered still
-  # holds up to 20 s of the old car current and, against the capped c,
-  # would read as household load; filtered still smooths a raw spike.
+  # Stop decision uses the lower of filtered and raw P1 per phase. See
+  # README.md, "Noise filtering".
   s1: "{{ [ [ v1|float(0), states('sensor.p1_meter_strom_fas_1')|float(0) ]|min - c1 - batt_a, 0 ]|max if live1 else failsafe_other }}"
   s2: "{{ [ [ v2|float(0), states('sensor.p1_meter_strom_fas_2')|float(0) ]|min - c2 - batt_a, 0 ]|max if live2 else failsafe_other }}"
   s3: "{{ [ [ v3|float(0), states('sensor.p1_meter_strom_fas_3')|float(0) ]|min - c3 - batt_a, 0 ]|max if live3 else failsafe_other }}"
@@ -259,9 +266,10 @@ variables:
   # Write a new max only on a meaningful change after the interval,
   # OR as an immediate reduction when a phase nears the fuse.
   do_write: >-
-    {{ ((delta | abs) >= deadband and secs_since >= min_interval)
-       or (delta <= -1 and emergency)
-       or ramp_step_due }}
+    {{ max_known
+       and (((delta | abs) >= deadband and secs_since >= min_interval)
+            or (delta <= -1 and emergency)
+            or ramp_step_due) }}
   ramp_end: >-
     {{ ramping
        and (not ramp_live or is_paused or not charging

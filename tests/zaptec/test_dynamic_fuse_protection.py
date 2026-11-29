@@ -47,6 +47,7 @@ def build_entities(
     sustained="off",
     batt_w=9660,
     p1=23.0,
+    p1_filt=None,
     max_a=6,
     car=None,
     p1_age=5,
@@ -54,9 +55,11 @@ def build_entities(
 ):
     """Entity table for one scenario; defaults are the optimiser charging at 9660 W.
 
-    sustained=None means the entity does not exist.
+    sustained=None means the entity does not exist. p1_filt is the
+    filtered phase value, p1 when None.
     """
     car = max_a if car is None else car
+    p1_filt = p1 if p1_filt is None else p1_filt
     changed = NOW - dt.timedelta(seconds=secs_since)
     reported = NOW - dt.timedelta(seconds=5)
     p1_reported = NOW - dt.timedelta(seconds=p1_age)
@@ -76,7 +79,7 @@ def build_entities(
     for eid in P1_RAW:
         put(eid, p1, last_reported=p1_reported)
     for eid in P1_FILT:
-        put(eid, p1)
+        put(eid, p1_filt)
     for eid in CAR:
         put(eid, car)
     return e
