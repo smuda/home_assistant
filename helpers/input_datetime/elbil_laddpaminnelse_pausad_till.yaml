@@ -1,0 +1,7 @@
+# Pause date for the 21:00 plug-in reminder
+# (automations/zaptec/Plug_in_reminder.yaml). Behaviour, and why there
+# is no `initial:`, live in the README section "Plug-in reminder".
+name: Laddpåminnelse pausad till
+icon: mdi:calendar-clock
+has_date: true
+has_time: false
