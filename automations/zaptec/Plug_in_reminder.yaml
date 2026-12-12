@@ -1,0 +1,52 @@
+# Plug-in reminder: at 21:00, nudge when the charger sees no car.
+# Watch-only, never writes the charger. Rationale and behaviour live
+# in the README section "Plug-in reminder"; keep it there, not here.
+id: "1796947200000"
+alias: Zaptec plug-in reminder (21:00)
+description: >-
+  At 21:00 sends a phone notification unless sensor.zag064494_laddstatus
+  is connected_*: "not plugged in" when it is disconnected, "status
+  unknown" for anything else (unavailable, unknown or an unexpected
+  status). Silent on days before
+  input_datetime.elbil_laddpaminnelse_pausad_till; an unknown or
+  unavailable pause date counts as not paused, so a broken helper never
+  silences the reminder. Reads only; never writes the charger.
+mode: single
+
+triggers:
+  - trigger: time
+    at: "21:00:00"
+
+variables:
+  status: "{{ states('sensor.zag064494_laddstatus') }}"
+  paused_until: "{{ states('input_datetime.elbil_laddpaminnelse_pausad_till') }}"
+  # ISO dates compare as strings, but digits sort before letters
+  # ("2026-12-11" < "unknown"), so unknown/unavailable need the guard.
+  paused: >-
+    {{ paused_until not in ['unknown', 'unavailable']
+       and now().strftime('%Y-%m-%d') < paused_until }}
+  title: >-
+    {{ 'Elbilen är inte inkopplad' if status == 'disconnected'
+       else 'Laddarens status okänd' }}
+  message: >-
+    {% if status == 'disconnected' -%}
+    Laddaren ser ingen bil kl 21:00. Koppla in bilen om den ska laddas
+    i natt.
+    {%- else -%}
+    Laddarens status är okänd kl 21:00 -- kolla att bilen är
+    inkopplad.
+    {%- endif %}
+
+conditions:
+  - condition: template
+    value_template: >-
+      {{ not paused and not (status | string).startswith('connected_') }}
+
+actions:
+  - action: notify.parents
+    data:
+      title: "{{ title }}"
+      message: "{{ message }}"
+      data:
+        push:
+          interruption-level: time-sensitive
