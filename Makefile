@@ -66,6 +66,7 @@ SCRIPTS_DEST := $(HA_USER)@$(HA_HOST):$(HA_CONFIG_DIR)/scripts/
 # Helpers, one file per helper, grouped into a subdir per domain:
 #   input_boolean: !include_dir_named helpers/input_boolean/
 #   input_number:  !include_dir_named helpers/input_number/
+#   input_datetime: !include_dir_named helpers/input_datetime/
 # so each file's basename becomes the helper's object id. A dir include
 # is bound to ONE domain, hence the subdirs; adding a domain means a new
 # subdir, a new key in the live configuration.yaml (plus one RESTART, a
@@ -75,7 +76,7 @@ SCRIPTS_DEST := $(HA_USER)@$(HA_HOST):$(HA_CONFIG_DIR)/scripts/
 # /config/helpers (GUI helpers live in .storage, not here).
 HELPERS_SRC  := helpers/
 HELPERS_DEST := $(HA_USER)@$(HA_HOST):$(HA_CONFIG_DIR)/helpers/
-HELPER_DOMAINS := input_boolean input_number
+HELPER_DOMAINS := input_boolean input_number input_datetime
 
 # YAML-mode dashboards, wired into configuration.yaml via
 #   lovelace:

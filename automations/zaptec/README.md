@@ -453,18 +453,19 @@ before. The dropout figures and timers are in that file.
 
 ## Entities used
 
-| Entity                                   | Role                                                 |
-| ---------------------------------------- | ---------------------------------------------------- |
-| `number.zag064494_max_laddstrom`         | Control -- max charge current, 0-16 A, step 1        |
-| `button.zag064494_stoppa_laddning`       | Control -- stop charging (last resort)               |
-| `button.zag064494_ateruppta_laddning`    | Control -- resume charging                           |
-| `input_boolean.zaptec_fuse_paused`       | Helper -- set while paused for the fuse              |
-| `input_boolean.zaptec_fuse_stop_pending` | Helper -- must_stop is true, stop confirmation timer |
-| `input_boolean.zaptec_fuse_ramping`      | Helper -- a ramp is in progress                      |
-| `sensor.zag064494_strom_fas_1..3`        | Charger's own current per phase                      |
-| `sensor.zag064494_laddstatus`            | Charge status (`connected_charging`, ...)            |
-| `sensor.p1_meter_strom_fas_1..3`         | Household total current per phase (incl. the car)    |
-| `sensor.p1_fas_1..3_filtrerad`           | Filtered P1 current used by the stop/emergency logic |
+| Entity                                            | Role                                                 |
+| ------------------------------------------------- | ---------------------------------------------------- |
+| `number.zag064494_max_laddstrom`                  | Control -- max charge current, 0-16 A, step 1        |
+| `button.zag064494_stoppa_laddning`                | Control -- stop charging (last resort)               |
+| `button.zag064494_ateruppta_laddning`             | Control -- resume charging                           |
+| `input_boolean.zaptec_fuse_paused`                | Helper -- set while paused for the fuse              |
+| `input_boolean.zaptec_fuse_stop_pending`          | Helper -- must_stop is true, stop confirmation timer |
+| `input_boolean.zaptec_fuse_ramping`               | Helper -- a ramp is in progress                      |
+| `input_datetime.elbil_laddpaminnelse_pausad_till` | Helper -- plug-in reminder paused until this date    |
+| `sensor.zag064494_strom_fas_1..3`                 | Charger's own current per phase                      |
+| `sensor.zag064494_laddstatus`                     | Charge status (`connected_charging`, ...)            |
+| `sensor.p1_meter_strom_fas_1..3`                  | Household total current per phase (incl. the car)    |
+| `sensor.p1_fas_1..3_filtrerad`                    | Filtered P1 current used by the stop/emergency logic |
 
 `ZAG064494` is the Zaptec Go (device type "Apollo"); network is
 `tn_3_phase`, installation type "Smart". The 16 A cap is the
@@ -630,11 +631,11 @@ charging at the time.
 
 ## Eco Mode nudge
 
-`Eco_mode_nudge.yaml` is the odd one out here: it only watches and
-notifies, and never writes to the charger. When the car is plugged
-in, Eco Mode either starts charging at once or holds the session in
-`connected_requesting` until the cheapest hours before its 06:00
-"ready by" deadline. Home Assistant cannot override that hold (a
+`Eco_mode_nudge.yaml` only watches and notifies, and never writes to
+the charger (like the plug-in reminder below). When the car is
+plugged in, Eco Mode either starts charging at once or holds the
+session in `connected_requesting` until the cheapest hours before its
+06:00 "ready by" deadline. Home Assistant cannot override that hold (a
 charger write would suspend Eco; see "Do not disturb Eco Mode"
 above), but tapping "Start charging" in the Zaptec app does. The
 nudge tells a human when a hold is worth that tap and leaves the
@@ -704,6 +705,60 @@ first deploy:
 ```
 input_number.set_value, entity elbil_laddpris_gap, value 0.50
 ```
+
+## Plug-in reminder
+
+`Plug_in_reminder.yaml` sends a phone notification at 21:00 when the
+charger sees no car. Watch-only; it never writes to the charger.
+
+Why: on 2026-12-10 the car was never plugged in and Home Assistant
+had no way to notice.
+
+Behaviour at 21:00. Only a `connected_*` status counts as a detected
+car; the rule is `not status.startswith('connected_')`.
+
+- `disconnected`: "Elbilen är inte inkopplad".
+- Anything else that is not `connected_*` (`unavailable`, `unknown`,
+  or an unexpected or renamed status): a separate "Laddarens status
+  okänd" message, since the charger cannot confirm a car either way.
+- `connected_requesting`, `connected_charging`, `connected_finished`:
+  a car is detected, nothing is sent.
+
+The notification is `time-sensitive` so it breaks through Focus
+modes, and has no action buttons.
+
+21:00 is a deliberate choice: 22:30 is normally after bedtime. A
+plug-in at e.g. 21:40 gets a harmless nudge first. If HA restarts
+exactly at 21:00 it misses that evening's check (assumed: HA's time
+trigger does not catch up a missed time).
+
+### Pausing it
+
+`helpers/input_datetime/elbil_laddpaminnelse_pausad_till.yaml` defines
+`input_datetime.elbil_laddpaminnelse_pausad_till`, a date-only helper
+shown on the Home dashboard in the EV-laddning card. The reminder is
+silent on days strictly before that date and runs again on it, so set
+it to the day you get home. A past date means not paused. The
+dashboard picker and `input_datetime.set_datetime` only accept real
+dates (the `set_datetime` schema validates `date` with `cv.date` in
+home-assistant/core
+`homeassistant/components/input_datetime/services.py`), so the state
+is a `YYYY-MM-DD` date, `unknown` or `unavailable`. A missing entity
+also reads `unknown` ("if you ask for an entity that does not exist
+at all, you get the text `unknown` back as well",
+https://www.home-assistant.io/docs/templating/states/). The last two
+count as not paused, so a broken helper can never silence the
+reminder. The automation guards them explicitly because ISO dates
+compare as strings and digits sort before letters
+(`"2026-12-11" < "unknown"` is true).
+
+The helper has no `initial:`, so the value survives a restart. A
+fresh helper starts at today's date, which is not paused
+(`homeassistant/components/input_datetime/entity.py` in
+home-assistant/core sets `default_value` from `dt_util.now()` with
+`FMT_DATE` and `00:00:00`). It is loaded via
+`input_datetime: !include_dir_named helpers/input_datetime/` in
+`configuration.yaml` (a new key, so one HA restart after adding it).
 
 ## Configuration
 

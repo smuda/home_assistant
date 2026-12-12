@@ -139,6 +139,8 @@ views:
             name: Laddat denna session
           - entity: sensor.zag064494_tilldelad_laddstrom
             name: Tilldelad ström
+          - entity: input_datetime.elbil_laddpaminnelse_pausad_till
+            name: Påminnelse pausad till
 
       - type: horizontal-stack
         cards:

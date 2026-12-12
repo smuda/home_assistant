@@ -310,6 +310,7 @@ bound to one domain, so each domain gets its own key in the live
 ```yaml
 input_boolean: !include_dir_named helpers/input_boolean/
 input_number:  !include_dir_named helpers/input_number/
+input_datetime: !include_dir_named helpers/input_datetime/
 ```
 
 Each file's basename becomes the helper's object id, so
