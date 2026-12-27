@@ -152,14 +152,14 @@ class TestFuseGuardBattery(FuseGuardTestBase):
     def test_dead_p1_failsafe_ignores_discount(self):
         v = self.run_case(p1_age=120)
         self.assertAlmostEqual(v["batt_a"], 14.0)
-        for name in ("o1", "o2", "o3"):
-            self.assertEqual(v[name], 18)
+        for i in range(3):
+            self.assertEqual(v["household"][i], 18)
         self.assertEqual(v["raw_target"], 6)
 
     def test_dead_p1_failsafe_stop_values_unchanged(self):
         v = self.run_case(p1_age=120)
-        for name in ("s1", "s2", "s3"):
-            self.assertEqual(v[name], 18)
+        for i in range(3):
+            self.assertEqual(v["household_stop"][i], 18)
 
     def test_battery_reading_capped(self):
         v = self.run_case(batt_w=50000, p1=30.0)

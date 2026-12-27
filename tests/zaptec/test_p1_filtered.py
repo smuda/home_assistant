@@ -152,8 +152,8 @@ class TestGuardOnFilteredStep(unittest.TestCase):
     def test_dead_raw_phase_uses_failsafe_not_the_frozen_filter(self):
         g = Guard(self.automation, self.table("unknown", "5.0"))
         failsafe = g.scope["failsafe_other"]
-        self.assertEqual(g.scope["o1"], failsafe)
-        self.assertEqual(g.scope["s1"], failsafe)
+        self.assertEqual(g.scope["household"][0], failsafe)
+        self.assertEqual(g.scope["household_stop"][0], failsafe)
 
 
 class TestTriggerPin(unittest.TestCase):
