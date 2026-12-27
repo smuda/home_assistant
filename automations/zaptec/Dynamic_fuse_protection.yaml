@@ -1,54 +1,19 @@
-# Zaptec dynamic fuse protection (deadband + rate-limited)
-# Changes the charge current RARELY to avoid the vehicle aborting
-# the session. Zaptec recommends updating no more than once every
-# 15 minutes; frequent changes can make the car (e.g. VW ID.4) drop
-# the charge. A near-fuse reading still triggers an immediate safety
-# cut. As a LAST RESORT, when even the 6 A minimum will not fit under
-# the fuse, it stops the car (a controlled stop is less harmful than
-# tripping the whole-house main fuse) and resumes when load drops. The
-# stop needs must_stop to hold for stop_confirm; the emergency cut
-# stays immediate. See README.md, "Stop confirmation". A charge
-# resumed from outside HA while paused clears the pause, so the guard
-# can stop or limit the car again.
-# Raises larger than ramp_step go in ramp_step steps ramp_interval
-# apart (a ramp), the one exception to the 15-min rule. See
-# README.md, "Ramp".
-# IMPORTANT: writes the charge current only while actually charging
-# (connected_charging), plus the Floor start while disconnected (see
-# README.md, "Do not disturb Eco Mode"). It never writes while merely
-# waiting (connected_requesting), because writing the charger current
-# overrides Zaptec's load balancer and is assumed to suspend Eco Mode
-# - touching it while Eco is waiting makes the car charge immediately
-# instead of at the cheap night hours. Eco decides WHEN; the guard
-# limits the current once a charge is under way and otherwise only
-# sets the Floor start while unplugged.
-# Ignores the house battery's grid charge while the optimiser yields
-# to the fuse, and counts it as load again on a sustained P1
-# overload. Reads the EMS mode and command from the held copies in
-# templates/sungrow_ems_held.yaml.
+# Zaptec dynamic fuse protection: limits the charger's max current so
+# no phase exceeds the main fuse -- rare changes, ramped raises, an
+# immediate cut near the fuse -- and stops the car only when even
+# 6 A will not fit. Never writes while Eco Mode waits.
 # Requires helpers: input_boolean.zaptec_fuse_paused,
 # input_boolean.zaptec_fuse_stop_pending and
-# input_boolean.zaptec_fuse_ramping. See README.md.
+# input_boolean.zaptec_fuse_ramping.
+# Design: README.md, "Keep changes infrequent", "Last-resort stop",
+# "How it works" and "Decision".
 id: "1781429136630"
 alias: Zaptec dynamic fuse protection (charge current)
 description: >-
   Limits Zaptec max charge current so no phase exceeds the main
-  fuse. Uses a deadband and a minimum interval between changes so
-  current is adjusted infrequently (vehicles abort on too-frequent
-  changes). A phase nearing the fuse forces an immediate reduction.
-  Raises of more than ramp_step are ramped in steps so the optimiser
-  has time to make room; cuts stay immediate.
-  Normally floors at 6 A rather than stopping; only when even 6 A
-  would still breach the fuse does it stop the car, resuming
-  automatically once household load falls. A stop needs the
-  must-stop condition to hold for stop_confirm (see README.md); the
-  emergency cut does not wait. Writes while charging, plus a Floor
-  start (6 A) once unplugged; never while the car waits, so it does
-  not disturb Zaptec Eco Mode scheduling. Ignores the battery's grid
-  charge while the 1KOMMA5 optimiser is in control and yielding;
-  counts it as household load again on a sustained P1 overload. A
-  charge resumed from outside HA clears the pause, so the guard can
-  stop or limit the car again.
+  fuse: rare changes, ramped raises, an immediate cut near the fuse,
+  and a confirmed last-resort stop. Never writes while Eco Mode
+  waits. See automations/zaptec/README.md.
 mode: single
 max_exceeded: silent
 
