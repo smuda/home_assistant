@@ -261,6 +261,25 @@ helper is on (so resume can be evaluated), while a stop is pending,
 or while disconnected with `max_laddstrom` not at 6 A (Floor start)
 -- never while `connected_requesting` (see Eco Mode below).
 
+### Decision
+
+The `decision` variable names the action a run takes, and the
+`choose` dispatches on it alone. The first value whose condition
+holds wins, in this order (the numbered list above):
+
+- `clear_pause_unplugged`: clear the pause helper; Floor start if due
+- `clear_pause_outside`: clear the pause helper only
+- `resume`: press resume, clear the pause helper
+- `stop`: press stop, set the pause helper, clear the pending and
+  ramping helpers
+- `write`: write `write_value`; start a ramp if due
+- `floor_start`: write `ev_min`
+- `none`: nothing
+
+Two steps run before the dispatch, whatever the decision: the
+stop-confirmation timer follows `stop_wanted`, and a finished ramp
+clears its helper.
+
 ### Max current unavailable
 
 While charging with `number.zag064494_max_laddstrom` unavailable or
@@ -360,7 +379,7 @@ when a filtered phase goes above `emergency_phase`; otherwise the cut
 would wait for the minute tick after the raw 23 A wake-up, which
 fires at the crossing, before the filtered value has moved.
 
-The charger's own current (`c1..c3`) is deliberately read raw
+The charger's own current (`c`) is deliberately read raw
 (`sensor.zag064494_strom_fas_{1,2,3}`), not filtered. The Zaptec
 sensor updates via the cloud only every few minutes, and a filter
 that recomputes only when its source updates shows the previous

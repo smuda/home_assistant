@@ -36,7 +36,7 @@ PAUSE_OFF = ("input_boolean.turn_off", PAUSED)
 PRESS_RESUME = ("button.press", "button.zag064494_ateruppta_laddning")
 STATUS = "sensor.zag064494_laddstatus"
 
-OUTSIDE_RESUME_BRANCH = "{{ resumed_outside }}"
+OUTSIDE_RESUME_BRANCH = "{{ decision == 'clear_pause_outside' }}"
 
 # Even 6 A will not fit: phase total 25.4 A with the car at 5.9 A, so
 # the others draw 19.5 A and 19.5 + 6 >= 25.
@@ -99,19 +99,10 @@ class OutsideResumeBase(unittest.TestCase):
         return found[0]
 
     def unplug_index(self):
-        return self.branch_index("{{ is_paused and status == 'disconnected' }}")
+        return self.branch_index("{{ decision == 'clear_pause_unplugged' }}")
 
     def resume_index(self):
-        # Substring, not exact: the loader keeps the newline and indent
-        # of this branch's multi-line template, so an exact match would
-        # break on any reflow.
-        found = [
-            i
-            for i, b in enumerate(self.branches())
-            if "can_resume" in b["conditions"][0]["value_template"]
-        ]
-        self.assertEqual(len(found), 1)
-        return found[0]
+        return self.branch_index("{{ decision == 'resume' }}")
 
 
 class TestResumedOutside(OutsideResumeBase):

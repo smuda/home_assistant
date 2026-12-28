@@ -1,54 +1,19 @@
-# Zaptec dynamic fuse protection (deadband + rate-limited)
-# Changes the charge current RARELY to avoid the vehicle aborting
-# the session. Zaptec recommends updating no more than once every
-# 15 minutes; frequent changes can make the car (e.g. VW ID.4) drop
-# the charge. A near-fuse reading still triggers an immediate safety
-# cut. As a LAST RESORT, when even the 6 A minimum will not fit under
-# the fuse, it stops the car (a controlled stop is less harmful than
-# tripping the whole-house main fuse) and resumes when load drops. The
-# stop needs must_stop to hold for stop_confirm; the emergency cut
-# stays immediate. See README.md, "Stop confirmation". A charge
-# resumed from outside HA while paused clears the pause, so the guard
-# can stop or limit the car again.
-# Raises larger than ramp_step go in ramp_step steps ramp_interval
-# apart (a ramp), the one exception to the 15-min rule. See
-# README.md, "Ramp".
-# IMPORTANT: writes the charge current only while actually charging
-# (connected_charging), plus the Floor start while disconnected (see
-# README.md, "Do not disturb Eco Mode"). It never writes while merely
-# waiting (connected_requesting), because writing the charger current
-# overrides Zaptec's load balancer and is assumed to suspend Eco Mode
-# - touching it while Eco is waiting makes the car charge immediately
-# instead of at the cheap night hours. Eco decides WHEN; the guard
-# limits the current once a charge is under way and otherwise only
-# sets the Floor start while unplugged.
-# Ignores the house battery's grid charge while the optimiser yields
-# to the fuse, and counts it as load again on a sustained P1
-# overload. Reads the EMS mode and command from the held copies in
-# templates/sungrow_ems_held.yaml.
+# Zaptec dynamic fuse protection: limits the charger's max current so
+# no phase exceeds the main fuse -- rare changes, ramped raises, an
+# immediate cut near the fuse -- and stops the car only when even
+# 6 A will not fit. Never writes while Eco Mode waits.
 # Requires helpers: input_boolean.zaptec_fuse_paused,
 # input_boolean.zaptec_fuse_stop_pending and
-# input_boolean.zaptec_fuse_ramping. See README.md.
+# input_boolean.zaptec_fuse_ramping.
+# Design: README.md, "Keep changes infrequent", "Last-resort stop",
+# "How it works" and "Decision".
 id: "1781429136630"
 alias: Zaptec dynamic fuse protection (charge current)
 description: >-
   Limits Zaptec max charge current so no phase exceeds the main
-  fuse. Uses a deadband and a minimum interval between changes so
-  current is adjusted infrequently (vehicles abort on too-frequent
-  changes). A phase nearing the fuse forces an immediate reduction.
-  Raises of more than ramp_step are ramped in steps so the optimiser
-  has time to make room; cuts stay immediate.
-  Normally floors at 6 A rather than stopping; only when even 6 A
-  would still breach the fuse does it stop the car, resuming
-  automatically once household load falls. A stop needs the
-  must-stop condition to hold for stop_confirm (see README.md); the
-  emergency cut does not wait. Writes while charging, plus a Floor
-  start (6 A) once unplugged; never while the car waits, so it does
-  not disturb Zaptec Eco Mode scheduling. Ignores the battery's grid
-  charge while the 1KOMMA5 optimiser is in control and yielding;
-  counts it as household load again on a sustained P1 overload. A
-  charge resumed from outside HA clears the pause, so the guard can
-  stop or limit the car again.
+  fuse: rare changes, ramped raises, an immediate cut near the fuse,
+  and a confirmed last-resort stop. Never writes while Eco Mode
+  waits. See automations/zaptec/README.md.
 mode: single
 max_exceeded: silent
 
@@ -126,23 +91,53 @@ variables:
   # filtering".
   # Capped at the commanded max: the car cannot draw more, so a raw
   # reading stuck high after a reduction cannot hide household load.
-  c1: "{{ [ states('sensor.zag064494_strom_fas_1')|float(0), current_max ]|min }}"
-  c2: "{{ [ states('sensor.zag064494_strom_fas_2')|float(0), current_max ]|min }}"
-  c3: "{{ [ states('sensor.zag064494_strom_fas_3')|float(0), current_max ]|min }}"
+  # Entity ids stay literal (no `~` concatenation) here and below:
+  # tests/zaptec/test_fuse_degraded_inputs.py finds the inputs by
+  # scanning this file for them.
+  c: >-
+    {%- set ns = namespace(out=[]) -%}
+    {%- for raw in [ states('sensor.zag064494_strom_fas_1'),
+                     states('sensor.zag064494_strom_fas_2'),
+                     states('sensor.zag064494_strom_fas_3') ] -%}
+      {%- set ns.out = ns.out + [ [ raw|float(0), current_max ]|min ] -%}
+    {%- endfor -%}
+    {{ ns.out }}
   cap: "{{ fuse - margin }}"
   # P1 liveness from the RAW meter. Use last_reported (advances on
   # every meter push, even an unchanged value) so a steady load is
   # not mistaken for a dead feed. The filtered sensor can sit
   # numeric-but-frozen if its source dies, so it is never trusted on
-  # its own.
-  live1: "{{ states('sensor.p1_meter_strom_fas_1') not in ['unknown','unavailable'] and (now() - states.sensor.p1_meter_strom_fas_1.last_reported).total_seconds() < max_age }}"
-  live2: "{{ states('sensor.p1_meter_strom_fas_2') not in ['unknown','unavailable'] and (now() - states.sensor.p1_meter_strom_fas_2.last_reported).total_seconds() < max_age }}"
-  live3: "{{ states('sensor.p1_meter_strom_fas_3') not in ['unknown','unavailable'] and (now() - states.sensor.p1_meter_strom_fas_3.last_reported).total_seconds() < max_age }}"
+  # its own. `and` short-circuits, so a missing meter (states() reads
+  # 'unknown') never reaches .last_reported.
+  live: >-
+    {%- set raw = [ states('sensor.p1_meter_strom_fas_1'),
+                    states('sensor.p1_meter_strom_fas_2'),
+                    states('sensor.p1_meter_strom_fas_3') ] -%}
+    {%- set meter = [ states.sensor.p1_meter_strom_fas_1,
+                      states.sensor.p1_meter_strom_fas_2,
+                      states.sensor.p1_meter_strom_fas_3 ] -%}
+    {%- set ns = namespace(out=[]) -%}
+    {%- for i in range(3) -%}
+      {%- set ns.out = ns.out + [
+            raw[i] not in ['unknown','unavailable']
+            and (now() - meter[i].last_reported).total_seconds() < max_age ] -%}
+    {%- endfor -%}
+    {{ ns.out }}
   # Decision value per phase: filtered (spike-smoothed) when present,
   # else the raw meter. See README.md, "Noise filtering".
-  v1: "{{ states('sensor.p1_fas_1_filtrerad') if states('sensor.p1_fas_1_filtrerad') not in ['unknown','unavailable'] else states('sensor.p1_meter_strom_fas_1') }}"
-  v2: "{{ states('sensor.p1_fas_2_filtrerad') if states('sensor.p1_fas_2_filtrerad') not in ['unknown','unavailable'] else states('sensor.p1_meter_strom_fas_2') }}"
-  v3: "{{ states('sensor.p1_fas_3_filtrerad') if states('sensor.p1_fas_3_filtrerad') not in ['unknown','unavailable'] else states('sensor.p1_meter_strom_fas_3') }}"
+  v: >-
+    {%- set filt = [ states('sensor.p1_fas_1_filtrerad'),
+                     states('sensor.p1_fas_2_filtrerad'),
+                     states('sensor.p1_fas_3_filtrerad') ] -%}
+    {%- set raw = [ states('sensor.p1_meter_strom_fas_1'),
+                    states('sensor.p1_meter_strom_fas_2'),
+                    states('sensor.p1_meter_strom_fas_3') ] -%}
+    {%- set ns = namespace(out=[]) -%}
+    {%- for i in range(3) -%}
+      {%- set ns.out = ns.out + [
+            filt[i] if filt[i] not in ['unknown','unavailable'] else raw[i] ] -%}
+    {%- endfor -%}
+    {{ ns.out }}
   # Optimiser grid-charging (External EMS, command raw 170), read from
   # the held copies (templates/sungrow_ems_held.yaml) that ride
   # through failed Modbus reads. The sustained-overload sensor checks
@@ -159,16 +154,21 @@ variables:
   batt_a: >-
     {{ ([ [ states('sensor.battery_charging_power')|float(0), 0 ]|max,
           batt_max_w ]|min / 3 / nominal_v) if optimiser_charging else 0 }}
-  # Other (non-car, non-yielding-battery) load per phase. When the P1
-  # feed is dead, fail SAFE to failsafe_other so the car floors to
-  # 6 A -- never read a dropout as zero load, which would let it allow
-  # the full 16 A.
-  o1: "{{ [ v1|float(0) - c1 - batt_a, 0 ]|max if live1 else failsafe_other }}"
-  o2: "{{ [ v2|float(0) - c2 - batt_a, 0 ]|max if live2 else failsafe_other }}"
-  o3: "{{ [ v3|float(0) - c3 - batt_a, 0 ]|max if live3 else failsafe_other }}"
-  other_max: "{{ [o1, o2, o3]|max }}"
+  # Household load per phase (see CONTEXT.md). When the P1 feed is
+  # dead, fail SAFE to failsafe_other so the car floors to 6 A --
+  # never read a dropout as zero load, which would let it allow the
+  # full 16 A.
+  household: >-
+    {%- set ns = namespace(out=[]) -%}
+    {%- for i in range(3) -%}
+      {%- set ns.out = ns.out + [
+            [ v[i]|float(0) - c[i] - batt_a, 0 ]|max
+            if live[i] else failsafe_other ] -%}
+    {%- endfor -%}
+    {{ ns.out }}
+  other_max: "{{ household|max }}"
   # Lowest per-phase headroom against the (fuse - margin) cap.
-  headroom: "{{ [ cap - o1, cap - o2, cap - o3 ]|min }}"
+  headroom: "{{ cap - other_max }}"
   raw_target: "{{ [ [ headroom|int(0), ev_max ]|min, ev_min ]|max }}"
   delta: "{{ raw_target - current_max }}"
   secs_since: >-
@@ -176,7 +176,12 @@ variables:
        .total_seconds() }}
   # Phase total (other + car) for the near-fuse emergency cut. Excludes
   # the yielding optimiser charge, so it is not the real P1 total then.
-  ptot_max: "{{ [ o1 + c1, o2 + c2, o3 + c3 ]|max }}"
+  ptot_max: >-
+    {%- set ns = namespace(out=[]) -%}
+    {%- for i in range(3) -%}
+      {%- set ns.out = ns.out + [ household[i] + c[i] ] -%}
+    {%- endfor -%}
+    {{ ns.out|max }}
   emergency: "{{ ptot_max >= emergency_phase }}"
   status: "{{ states('sensor.zag064494_laddstatus') }}"
   # Floor start, see README.md, "Do not disturb Eco Mode".
@@ -243,14 +248,22 @@ variables:
     {{ is_paused and charging
        and states.sensor.zag064494_laddstatus.last_changed
            > states.input_boolean.zaptec_fuse_paused.last_changed }}
-  # Stop decision uses the lower of filtered and raw P1 per phase. See
-  # README.md, "Noise filtering".
-  s1: "{{ [ [ v1|float(0), states('sensor.p1_meter_strom_fas_1')|float(0) ]|min - c1 - batt_a, 0 ]|max if live1 else failsafe_other }}"
-  s2: "{{ [ [ v2|float(0), states('sensor.p1_meter_strom_fas_2')|float(0) ]|min - c2 - batt_a, 0 ]|max if live2 else failsafe_other }}"
-  s3: "{{ [ [ v3|float(0), states('sensor.p1_meter_strom_fas_3')|float(0) ]|min - c3 - batt_a, 0 ]|max if live3 else failsafe_other }}"
+  # Household load for the stop decision: from the lower of filtered
+  # and raw P1 per phase. See README.md, "Noise filtering".
+  household_stop: >-
+    {%- set raw = [ states('sensor.p1_meter_strom_fas_1'),
+                    states('sensor.p1_meter_strom_fas_2'),
+                    states('sensor.p1_meter_strom_fas_3') ] -%}
+    {%- set ns = namespace(out=[]) -%}
+    {%- for i in range(3) -%}
+      {%- set ns.out = ns.out + [
+            [ [ v[i]|float(0), raw[i]|float(0) ]|min - c[i] - batt_a, 0 ]|max
+            if live[i] else failsafe_other ] -%}
+    {%- endfor -%}
+    {{ ns.out }}
   # Even the 6 A minimum would push a phase to/over the fuse: the
   # car cannot help, so a controlled stop beats a tripped main fuse.
-  must_stop: "{{ [s1, s2, s3]|max + ev_min >= fuse }}"
+  must_stop: "{{ household_stop|max + ev_min >= fuse }}"
   # must_stop while the guard may act (charging, not already paused).
   stop_wanted: "{{ not is_paused and charging and must_stop }}"
   # The `for:` trigger and now()/last_changed use different clocks, so
@@ -275,6 +288,27 @@ variables:
        and (not ramp_live or is_paused or not charging
             or (delta <= 0 and car_fresh)
             or (delta < 0 and do_write)) }}
+  # The one action this run takes, see README.md, "Decision". The
+  # first line that holds wins; a later line may repeat a guard an
+  # earlier one already rules out.
+  decision: >-
+    {%- if is_paused and status == 'disconnected' -%}
+      clear_pause_unplugged
+    {%- elif resumed_outside -%}
+      clear_pause_outside
+    {%- elif is_paused and can_resume and status != 'disconnected'
+             and secs_since_pause >= resume_min_hold -%}
+      resume
+    {%- elif stop_wanted and stop_confirmed
+             and secs_since_pause >= restop_lockout -%}
+      stop
+    {%- elif not is_paused and charging and do_write -%}
+      write
+    {%- elif not is_paused and floor_start_due -%}
+      floor_start
+    {%- else -%}
+      none
+    {%- endif -%}
 
 actions:
   # Keep the confirmation timer in sync with stop_wanted. The
@@ -297,13 +331,14 @@ actions:
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.zaptec_fuse_ramping
+  # Dispatch on decision only; its order lives in the variable.
   - choose:
       # Unplugged while paused: clear the stale pause flag at once,
-      # and Floor start if it is due. Before the delay, the Floor
-      # start branch below writes on a later run.
+      # and Floor start if it is due. Before the delay, a later run
+      # writes it as floor_start.
       - conditions:
           - condition: template
-            value_template: "{{ is_paused and status == 'disconnected' }}"
+            value_template: "{{ decision == 'clear_pause_unplugged' }}"
         sequence:
           - action: input_boolean.turn_off
             target:
@@ -320,7 +355,7 @@ actions:
       # "Resumed outside HA".
       - conditions:
           - condition: template
-            value_template: "{{ resumed_outside }}"
+            value_template: "{{ decision == 'clear_pause_outside' }}"
         sequence:
           - action: input_boolean.turn_off
             target:
@@ -329,9 +364,7 @@ actions:
       # Resume: we paused for the fuse and load has now dropped.
       - conditions:
           - condition: template
-            value_template: >-
-              {{ is_paused and can_resume and status != 'disconnected'
-                 and secs_since_pause >= resume_min_hold }}
+            value_template: "{{ decision == 'resume' }}"
         sequence:
           - action: button.press
             target:
@@ -341,14 +374,12 @@ actions:
               entity_id: input_boolean.zaptec_fuse_paused
 
       # Last resort: even 6 A will not fit under the fuse -> stop, once
-      # must_stop has held for stop_confirm. While it is pending the
-      # choose falls through, so the emergency cut below still fires
-      # on the first evaluation.
+      # must_stop has held for stop_confirm. While it is pending,
+      # decision falls through to write, so the emergency cut still
+      # fires on the first evaluation.
       - conditions:
           - condition: template
-            value_template: >-
-              {{ stop_wanted and stop_confirmed
-                 and secs_since_pause >= restop_lockout }}
+            value_template: "{{ decision == 'stop' }}"
         sequence:
           - action: button.press
             target:
@@ -366,7 +397,7 @@ actions:
       # Normal path: adjust max charge current within the fuse.
       - conditions:
           - condition: template
-            value_template: "{{ not is_paused and charging and do_write }}"
+            value_template: "{{ decision == 'write' }}"
         sequence:
           - action: number.set_value
             target:
@@ -382,7 +413,7 @@ actions:
       # Floor start, see README.md, "Do not disturb Eco Mode".
       - conditions:
           - condition: template
-            value_template: "{{ not is_paused and floor_start_due }}"
+            value_template: "{{ decision == 'floor_start' }}"
         sequence:
           - action: number.set_value
             target:
